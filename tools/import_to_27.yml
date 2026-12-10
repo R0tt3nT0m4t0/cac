@@ -1,0 +1,24 @@
+- name: Import a 2.4 awxkit export into AAP 2.7
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    controller_host: "{{ lookup('ansible.builtin.env', 'CONTROLLER_HOST') }}"
+    controller_username: "{{ lookup('ansible.builtin.env', 'CONTROLLER_USERNAME') | default('admin', true) }}"
+    controller_password: "{{ lookup('ansible.builtin.env', 'CONTROLLER_PASSWORD') }}"
+    controller_validate_certs: "{{ lookup('ansible.builtin.env', 'CONTROLLER_VERIFY_SSL') | default(true, true) | bool }}"
+  tasks:
+    - name: Import full_export.json
+      ansible.controller.import:
+        assets: "{{ lookup('ansible.builtin.file', export_file) | from_json }}"
+        controller_host: "{{ controller_host }}"
+        controller_username: "{{ controller_username }}"
+        controller_password: "{{ controller_password }}"
+        validate_certs: "{{ controller_validate_certs }}"
+
+# export CONTROLLER_HOST=https://aap27.example.com
+# export CONTROLLER_USERNAME=admin
+# export CONTROLLER_PASSWORD='...'
+# export CONTROLLER_VERIFY_SSL=false   # self-signed lab certs
+# ansible-playbook import_to_27.yml \
+#   -e export_file=aap_config_export/<host>_<timestamp>/full_export.json
