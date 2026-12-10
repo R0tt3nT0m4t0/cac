@@ -20,5 +20,4 @@
 # export CONTROLLER_USERNAME=admin
 # export CONTROLLER_PASSWORD='...'
 # export CONTROLLER_VERIFY_SSL=false   # self-signed lab certs
-# ansible-playbook import_to_27.yml \
-#   -e export_file=aap_config_export/<host>_<timestamp>/full_export.json
+# ansible-playbook import_to_27.yml -e export_file=</path/to/<host>_<timestamp>.json>
