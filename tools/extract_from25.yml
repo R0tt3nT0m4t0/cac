@@ -1,60 +1,210 @@
 ---
-- name: Extract Credential List from AAP 2.5
+# Export the configuration of an AAP 2.5 / 2.6 cluster (platform gateway +
+# automation controller) as infra.aap_configuration variable files.
+#
+# Usage:
+#   ansible-playbook extract_from25.yml -e @secrets.yml --ask-vault-pass
+#   ansible-playbook extract_from25.yml   # with AAP_HOSTNAME/AAP_USERNAME/AAP_PASSWORD exported
+#
+# The output directory can be fed straight to push_to_aap26.yml, committed to
+# git as Configuration as Code, or loaded with include_vars.
+- name: Export AAP objects as Configuration as Code
   hosts: localhost
-  gather_facts: false
   connection: local
+  gather_facts: false
 
   vars:
-    controller_api_url: "https://aap.home.lab/api/controller/v2/credentials"
-    controller_username: "admin"
-    controller_password: "redhat123"
-    output_file: "aap25_credentials.txt"
+    # --- Connection (same names as infra.aap_configuration) -----------------
+    aap_hostname: "{{ lookup('ansible.builtin.env', 'AAP_HOSTNAME') }}"
+    aap_username: "{{ lookup('ansible.builtin.env', 'AAP_USERNAME') | default('admin', true) }}"
+    aap_password: "{{ lookup('ansible.builtin.env', 'AAP_PASSWORD') }}"
+    aap_token: "{{ lookup('ansible.builtin.env', 'AAP_TOKEN') }}"
+    aap_validate_certs: "{{ lookup('ansible.builtin.env', 'AAP_VALIDATE_CERTS') | default(true, true) | bool }}"
+    aap_request_timeout: 60
+    aap_page_size: 200
+
+    # --- Platform layout -----------------------------------------------------
+    # 2.5/2.6: identity objects (organizations, teams, users) live in the
+    # gateway. Set to false (and the API path to /api/v2/) for AAP 2.4.
+    aap_platform_gateway: true
+    aap_controller_api_path: "{{ '/api/controller/v2/' if aap_platform_gateway | bool else '/api/v2/' }}"
+    aap_gateway_api_path: /api/gateway/v1/
+
+    # --- Export options ------------------------------------------------------
+    # Hosts/groups of inventories fed by an inventory source are regenerated
+    # by that source, so they are skipped unless this is true.
+    cac_export_sourced_hosts: false
+    # Also keep the raw API responses (JSON) next to the CaC files.
+    cac_export_raw: true
+    cac_output_dir: "{{ playbook_dir }}/aap_config_export/{{ __base_url | urlsplit('hostname') }}"
+
+    __base_url: "{{ ((aap_hostname is match('https?://')) | ternary('', 'https://') ~ aap_hostname) | regex_replace('/+$', '') }}"
+    __ctrl: "{{ __base_url }}{{ aap_controller_api_path }}"
+    __gw: "{{ __base_url }}{{ aap_gateway_api_path }}"
+    __identity: "{{ __gw if aap_platform_gateway | bool else __ctrl }}"
+    aap_auth_headers: "{{ {'Authorization': 'Bearer ' ~ aap_token} if aap_token | length > 0 else {} }}"
+
+    # endpoint key -> URL. Managed (built-in) objects are filtered server-side
+    # where the API allows it and again in the aap_cac_export filter.
+    __list_endpoints:
+      organizations: "{{ __identity }}organizations/"
+      teams: "{{ __identity }}teams/"
+      users: "{{ __identity }}users/"
+      controller_organizations: "{{ __ctrl }}organizations/"
+      credential_types: "{{ __ctrl }}credential_types/?managed=false"
+      credentials: "{{ __ctrl }}credentials/?managed=false"
+      credential_input_sources: "{{ __ctrl }}credential_input_sources/"
+      execution_environments: "{{ __ctrl }}execution_environments/?managed=false"
+      notification_templates: "{{ __ctrl }}notification_templates/"
+      labels: "{{ __ctrl }}labels/"
+      projects: "{{ __ctrl }}projects/"
+      inventories: "{{ __ctrl }}inventories/"
+      inventory_sources: "{{ __ctrl }}inventory_sources/"
+      hosts: "{{ __ctrl }}hosts/"
+      groups: "{{ __ctrl }}groups/"
+      job_templates: "{{ __ctrl }}job_templates/"
+      workflow_job_templates: "{{ __ctrl }}workflow_job_templates/"
+      workflow_job_template_nodes: "{{ __ctrl }}workflow_job_template_nodes/"
+      workflow_approval_templates: "{{ __ctrl }}unified_job_templates/?type=workflow_approval_template"
+      schedules: "{{ __ctrl }}schedules/"
 
   tasks:
+    - name: Validate connection settings
+      ansible.builtin.assert:
+        that:
+          - aap_hostname | length > 0
+          - aap_token | length > 0 or (aap_username | length > 0 and aap_password | length > 0)
+        fail_msg: >-
+          Set aap_hostname and either aap_token or aap_username/aap_password
+          (vault file with -e @file, or AAP_* environment variables).
+        quiet: true
 
-    - name: Fetch credentials from API
+    - name: Check that the controller API is reachable
       ansible.builtin.uri:
-        url: "{{ controller_api_url }}?page_size=200"
-        method: GET
-        user: "{{ controller_username }}"
-        password: "{{ controller_password }}"
-        force_basic_auth: true
-        validate_certs: false
-        status_code: 200
-      register: credential_response
+        url: "{{ __ctrl }}ping/"
+        validate_certs: "{{ aap_validate_certs }}"
+        timeout: "{{ aap_request_timeout }}"
+      register: __ping
 
-    - name: Transform and save as YAML
+    - name: Initialise the raw data store
+      ansible.builtin.set_fact:
+        aap_raw: {}
+
+    - name: Fetch all list endpoints
+      ansible.builtin.include_tasks: tasks/fetch_all.yml
+      loop: "{{ __list_endpoints | dict2items }}"
+      loop_control:
+        loop_var: __endpoint
+        label: "{{ __endpoint.key }}"
+      vars:
+        __key: "{{ __endpoint.key }}"
+        __url: "{{ __endpoint.value }}"
+      when: aap_platform_gateway | bool or __endpoint.key != 'controller_organizations'
+
+    - name: Fetch per-object details
+      ansible.builtin.include_tasks: tasks/fetch_each.yml
+      loop:
+        - key: galaxy_credentials
+          items: >-
+            {{ aap_raw.controller_organizations | default(aap_raw.organizations)
+               | aap_detail_items(__ctrl ~ 'organizations/{id}/galaxy_credentials/?page_size=200') }}
+        - key: input_inventories
+          items: >-
+            {{ aap_raw.inventories | selectattr('kind', 'equalto', 'constructed')
+               | aap_detail_items(__ctrl ~ 'inventories/{id}/input_inventories/?page_size=200') }}
+        - key: inventory_scripts
+          # Only manual inventories with groups: gives group membership/children.
+          items: >-
+            {{ aap_raw.inventories | selectattr('kind', 'equalto', '')
+               | selectattr('id', 'in', aap_raw.groups | map(attribute='inventory') | list)
+               | selectattr('has_inventory_sources', 'in', [true, false] if cac_export_sourced_hosts | bool else [false])
+               | aap_detail_items(__ctrl ~ 'inventories/{id}/script/?hostvars=0&towervars=0&all=1') }}
+        - key: survey_specs
+          items: >-
+            {{ (aap_raw.job_templates | selectattr('survey_enabled')
+                | aap_detail_items(__ctrl ~ 'job_templates/{id}/survey_spec/', 'job_template:'))
+               + (aap_raw.workflow_job_templates | selectattr('survey_enabled')
+                | aap_detail_items(__ctrl ~ 'workflow_job_templates/{id}/survey_spec/', 'workflow_job_template:')) }}
+      loop_control:
+        loop_var: __detail
+        label: "{{ __detail.key }}"
+      vars:
+        __key: "{{ __detail.key }}"
+        __items: "{{ __detail['items'] }}"
+
+    - name: Convert API objects to Configuration as Code
+      ansible.builtin.set_fact:
+        __export: >-
+          {{ aap_raw | aap_cac_export(platform_gateway=aap_platform_gateway | bool,
+                                      export_sourced_hosts=cac_export_sourced_hosts | bool) }}
+
+    - name: Create the output directory
+      ansible.builtin.file:
+        path: "{{ cac_output_dir }}"
+        state: directory
+        mode: "0750"
+
+    - name: Find files from a previous export
+      ansible.builtin.find:
+        paths: "{{ cac_output_dir }}"
+        patterns: '^(aap|controller)_.*\.yml$,^secrets_template\.yml$'
+        use_regex: true
+      register: __stale
+
+    - name: Remove files from a previous export (objects may have been deleted)
+      ansible.builtin.file:
+        path: "{{ __file.path }}"
+        state: absent
+      loop: "{{ __stale.files }}"
+      loop_control:
+        loop_var: __file
+        label: "{{ __file.path | basename }}"
+
+    - name: Write the Configuration as Code files
       ansible.builtin.copy:
-        dest: "./{{ output_file }}"
-        mode: '0644'
+        content: "{{ __file.value }}"
+        dest: "{{ cac_output_dir }}/{{ __file.key }}"
+        mode: "0640"
+      loop: "{{ __export.files | dict2items }}"
+      loop_control:
+        loop_var: __file
+        label: "{{ __file.key }}"
+
+    - name: Write export metadata
+      ansible.builtin.copy:
+        dest: "{{ cac_output_dir }}/export_info.yml"
+        mode: "0640"
         content: |
           ---
-          controller_credentials:
-          {% for cred in credential_response.json.results %}
-            - name: "{{ cred.name }}"
-              description: "{{ cred.description | default('') }}"
-              organization: "{{ cred.summary_fields.organization.name if cred.summary_fields.organization is defined else 'Default' }}"
-              credential_type: "{{ cred.summary_fields.credential_type.name }}"
-              # Secrets cannot be exported via API; placeholders added for manual entry
-              inputs:
-          {% for key, value in cred.inputs.items() %}
-                {{ key }}: "{{ value if 'password' not in key and 'key' not in key and 'secret' not in key else 'PASSWORD' }}"
-          {% endfor %}
-          {% endfor %}
+          source: {{ __base_url }}
+          controller_version: {{ __ping.json.version | default('unknown') }}
+          exported_at: {{ now(utc=true).strftime('%Y-%m-%dT%H:%M:%SZ') }}
+          objects:
+          {{ __export.summary | to_nice_yaml(indent=2) | indent(2, first=true) }}
 
-#    - name: Extract names and save to file
-#      ansible.builtin.copy:
-#        content: |
-#          # AAP Credential Export - {{ ansible_date_time.iso8601 if ansible_date_time is defined else "Now" }}
-#          {% for cred in credential_response.json.results %}
-#          - {{ cred.name }} (ID: {{ cred.id }}, Type: {{ cred.credential_type }})
-#          {% endfor %}
-#        dest: "./{{ output_file }}"
+    - name: Save the raw API responses
+      when: cac_export_raw | bool
+      block:
+        - name: Create the raw output directory
+          ansible.builtin.file:
+            path: "{{ cac_output_dir }}/raw"
+            state: directory
+            mode: "0750"
 
-#    - name: Summary
-#      ansible.builtin.debug:
-#        msg: "Successfully extracted {{ credential_response.json.count }} credentials to {{ output_file }}"
+        - name: Write one JSON file per endpoint
+          ansible.builtin.copy:
+            content: "{{ __raw.value | to_nice_json }}"
+            dest: "{{ cac_output_dir }}/raw/{{ __raw.key }}.json"
+            mode: "0640"
+          loop: "{{ aap_raw | dict2items }}"
+          loop_control:
+            loop_var: __raw
+            label: "{{ __raw.key }}"
 
     - name: Summary
       ansible.builtin.debug:
-        msg: "Full YAML definitions exported to {{ output_file }}."
+        msg:
+          - "Exported to {{ cac_output_dir }}"
+          - "{{ __export.summary }}"
+          - "{{ 'Secrets need to be provided: see secrets_template.yml' if 'secrets_template.yml' in __export.files else 'No secrets referenced' }}"
+...

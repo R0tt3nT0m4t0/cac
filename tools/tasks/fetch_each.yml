@@ -1,0 +1,29 @@
+---
+# GET one URL per object and store the JSON bodies in aap_raw[__key] as a
+# dictionary indexed by __items[].key.
+#
+# Expects: __key, __items (list of {key: ..., url: ...})
+- name: "Fetch per-object details for {{ __key }}"
+  ansible.builtin.uri:
+    url: "{{ __item.url }}"
+    method: GET
+    headers: "{{ aap_auth_headers }}"
+    url_username: "{{ omit if aap_token | length > 0 else aap_username }}"
+    url_password: "{{ omit if aap_token | length > 0 else aap_password }}"
+    force_basic_auth: "{{ aap_token | length == 0 }}"
+    validate_certs: "{{ aap_validate_certs }}"
+    timeout: "{{ aap_request_timeout }}"
+    status_code: 200
+  loop: "{{ __items }}"
+  loop_control:
+    loop_var: __item
+    label: "{{ __key }} {{ __item.key }}"
+  register: __each
+
+- name: "Store {{ __key }}"
+  ansible.builtin.set_fact:
+    aap_raw: >-
+      {{ aap_raw | combine({__key: dict(__each.results | default([]) | map(attribute='__item') | map(attribute='key')
+         | zip(__each.results | default([]) | map(attribute='json')
+               | map('extract_results_if_paginated')))}) }}
+...

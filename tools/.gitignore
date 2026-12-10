@@ -1,0 +1,3 @@
+# Exports contain inventory data and secret references; commit them on purpose
+aap_config_export/
+secrets.yml

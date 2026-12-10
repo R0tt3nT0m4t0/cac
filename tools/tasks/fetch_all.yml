@@ -1,0 +1,41 @@
+---
+# Fetch every page of an AAP list endpoint and store the results in
+# aap_raw[__key].
+#
+# Expects: __key, __url (absolute URL, may already contain query params)
+- name: "Fetch first page of {{ __key }}"
+  ansible.builtin.uri:
+    url: "{{ __url }}{{ '&' if '?' in __url else '?' }}page_size={{ aap_page_size }}&page=1"
+    method: GET
+    headers: "{{ aap_auth_headers }}"
+    url_username: "{{ omit if aap_token | length > 0 else aap_username }}"
+    url_password: "{{ omit if aap_token | length > 0 else aap_password }}"
+    force_basic_auth: "{{ aap_token | length == 0 }}"
+    validate_certs: "{{ aap_validate_certs }}"
+    timeout: "{{ aap_request_timeout }}"
+    status_code: 200
+  register: __first_page
+
+- name: "Fetch remaining pages of {{ __key }}"
+  ansible.builtin.uri:
+    url: "{{ __url }}{{ '&' if '?' in __url else '?' }}page_size={{ aap_page_size }}&page={{ __page }}"
+    method: GET
+    headers: "{{ aap_auth_headers }}"
+    url_username: "{{ omit if aap_token | length > 0 else aap_username }}"
+    url_password: "{{ omit if aap_token | length > 0 else aap_password }}"
+    force_basic_auth: "{{ aap_token | length == 0 }}"
+    validate_certs: "{{ aap_validate_certs }}"
+    timeout: "{{ aap_request_timeout }}"
+    status_code: 200
+  loop: "{{ range(2, ((__first_page.json.count | int) / (aap_page_size | int)) | round(0, 'ceil') | int + 1) | list }}"
+  loop_control:
+    loop_var: __page
+    label: "{{ __key }} page {{ __page }}"
+  register: __other_pages
+
+- name: "Store {{ __key }}"
+  ansible.builtin.set_fact:
+    aap_raw: >-
+      {{ aap_raw | combine({__key: __first_page.json.results
+         + (__other_pages.results | default([]) | map(attribute='json') | map(attribute='results') | flatten)}) }}
+...

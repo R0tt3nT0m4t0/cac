@@ -1,51 +1,172 @@
 = Tools
 
-== Export current configurations
+Playbooks to extract the objects defined in a running Ansible Automation
+Platform cluster as YAML, so they can be kept as Configuration as Code (CaC)
+or moved to another cluster.
 
-Use the provided playbook to extract the configurations from you current environment
+[cols="1,1,3"]
+|===
+| Playbook | Source | Output
 
-=== Pre-requisites:
+| `extract_from25.yml`
+| AAP 2.5 / 2.6 (also 2.4 with `-e aap_platform_gateway=false`)
+| One `infra.aap_configuration` variable file per object type, ready to be
+  applied with `push_to_aap26.yml` or any CaC playbook. Raw API JSON is kept in `raw/`.
 
-In any system with local `ansible-core` and with connectivity to the controllers install the following:
+| `push_to_aap26.yml`
+| Output of `extract_from25.yml`
+| Applies the objects to an AAP 2.5 / 2.6 cluster with `infra.aap_configuration.dispatch`.
+
+| `extract_config24.yml`
+| AAP 2.4 controller
+| `awx.awx.export` dump (awxkit format) as JSON plus one YAML per type.
+  Re-importable with `awx.awx.import`; not in CaC variable format.
+|===
+
+== Pre-requisites
+
+On the machine running the playbooks (no software is needed on the AAP nodes):
 
 [source,bash]
 ----
-$ ansible-galaxy collection install awx.awx
-$ pip3 install awxkit
+$ ansible-galaxy collection install -r ../requirements.yml   # infra.aap_configuration for the push
+$ pip3 install awxkit                                         # only for extract_config24.yml
 ----
 
-In the controller machine as the regular user (usually "ansible") install:
+`extract_from25.yml` only uses `ansible.builtin` modules plus the filter in
+`filter_plugins/`, so it runs with a plain `ansible-core`.
+
+== Connection settings
+
+Never hard-code passwords in the playbooks. Use either environment variables:
 
 [source,bash]
 ----
-$ ssh automationcontroller.home.lab "sudo dnf install -yq pip3"
-$ ssh automationcontroller.home.lab "pip3 install awxkit"
+$ export AAP_HOSTNAME=https://aap.home.lab AAP_USERNAME=admin AAP_PASSWORD='...'
+$ export AAP_VALIDATE_CERTS=false     # lab clusters with self-signed certificates
 ----
 
-=== Executing
+or a vault file passed with `-e @file`:
 
-Run the playbook in your localhost as follows:
+[source,yaml]
+----
+# connection.yml  ->  ansible-vault encrypt connection.yml
+aap_hostname: https://aap.home.lab
+aap_username: admin
+aap_password: "..."
+aap_validate_certs: false
+# aap_token: "..."   # gateway OAuth token, used instead of username/password
+----
+
+For `extract_config24.yml` the names are `controller_host`, `controller_username`,
+`controller_password`, `controller_validate_certs` (or `CONTROLLER_*` variables).
+
+== Export (AAP 2.5 / 2.6)
 
 [source,bash]
 ----
-$ ansible-playbook -i 'localhost,' -k extract_config.yml
+$ ansible-playbook extract_from25.yml -e @connection.yml --ask-vault-pass
 ----
 
-=== Results
+Output in `aap_config_export/<hostname>/` (override with `-e cac_output_dir=...`):
 
-Explore the created folder `aap_config_export` where all the configurations will be stored
+----
+aap_config_export/aap.home.lab/
+├── aap_organizations.yml              # gateway: organizations, teams, users
+├── aap_teams.yml
+├── aap_user_accounts.yml
+├── controller_organizations.yml       # controller side: galaxy credentials, default EE, max hosts
+├── controller_credential_types.yml
+├── controller_credentials.yml
+├── controller_credential_input_sources.yml
+├── controller_execution_environments.yml
+├── controller_notifications.yml
+├── controller_labels.yml
+├── controller_projects.yml
+├── controller_inventories.yml
+├── controller_inventory_sources.yml
+├── controller_hosts.yml
+├── controller_groups.yml
+├── controller_templates.yml
+├── controller_workflows.yml           # including workflow nodes and approval nodes
+├── controller_schedules.yml
+├── secrets_template.yml               # secrets the API does not return
+├── export_info.yml                    # source, version, timestamp, object counts
+└── raw/*.json                         # untouched API responses
+----
+
+Only files for object types that exist are written. Each run replaces the
+previous CaC files in the directory, so `git diff` shows what changed on the cluster.
+
+=== What is exported, and how
+
+* Objects reference each other by name, not by database id, so they can be applied to another cluster.
+* Built-in objects that already exist on every cluster are skipped: managed
+  credential types, credentials and execution environments, system job
+  schedules, and internal users such as `_system`.
+* Hosts and groups are exported only for manually maintained inventories.
+  Inventories fed by an inventory source get them back from that source
+  (`-e cac_export_sourced_hosts=true` to export them anyway). Smart and
+  constructed inventories are exported as definitions; their content is computed.
+* Survey specs are exported for templates with the survey enabled.
+* Values containing Jinja (`{{ }}`) in extra vars, host vars, credential type
+  injectors, etc. are tagged `!unsafe`, so Ansible applies them literally instead of templating them.
+
+=== Secrets
+
+The API never returns secret values (`$encrypted$`). The export replaces each one with
+a reference such as `{{ cac_secrets.credentials["AAP Admin"]["password"] }}`
+and lists all of them in `secrets_template.yml`:
+
+[source,bash]
+----
+$ cd aap_config_export/aap.home.lab
+$ cp secrets_template.yml secrets.yml   # replace every CHANGEME
+$ ansible-vault encrypt secrets.yml
+----
+
+If a credential name is used in more than one organization, the key is `<organization>/<name>`.
+
+=== Not exported (yet)
+
+* User passwords (users created on the target have to set or reset them).
+* Role assignments (RBAC) for users and teams.
+* Notification and instance group associations on organizations, projects,
+  inventories and templates. Credentials attached to workflow nodes.
+* Platform settings, authenticators, instance groups and the license.
+
+== Push to AAP 2.6
+
+[source,bash]
+----
+$ ansible-playbook push_to_aap26.yml \
+    -e cac_import_dir=aap_config_export/aap.home.lab \
+    -e @connection_aap26.yml --ask-vault-pass
+----
+
+* The playbook refuses to run if the export references secrets and `secrets.yml` is missing.
+* Credentials that already exist on the target keep their current secrets.
+  Add `-e cac_update_secrets=true` to overwrite them with the values in `secrets.yml`.
+
+== Export (AAP 2.4 with awx.awx.export)
+
+[source,bash]
+----
+$ ansible-playbook extract_config24.yml -e @connection24.yml --ask-vault-pass
+----
 
 [source,bash]
 ----
 $ tree aap_config_export/
 aap_config_export/
-├── credentials_export_2025-04-14T18:09:43Z.yml
-├── execution_environments_export_2025-04-14T18:09:43Z.yml
-├── full_export_2025-04-14T18:09:43Z.json
-├── inventory_export_2025-04-14T18:09:43Z.yml
-├── job_templates_export_2025-04-14T18:09:43Z.yml
-├── organizations_export_2025-04-14T18:09:43Z.yml
-├── projects_export_2025-04-14T18:09:43Z.yml
-├── schedules_export_2025-04-14T18:09:43Z.yml
-└── users_export_2025-04-14T18:09:43Z.yml
+└── automationcontroller.home.lab_20250414T180943Z
+    ├── full_export.json        # input for awx.awx.import
+    ├── credentials.yml
+    ├── execution_environments.yml
+    ├── inventory.yml
+    ├── job_templates.yml
+    ├── organizations.yml
+    ├── projects.yml
+    ├── schedules.yml
+    └── users.yml
 ----
